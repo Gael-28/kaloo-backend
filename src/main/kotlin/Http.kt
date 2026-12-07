@@ -14,6 +14,7 @@ fun Application.configureHttp() {
         allowMethod(HttpMethod.Patch)
         allowHeader(HttpHeaders.ContentType)
         allowHeader(HttpHeaders.Authorization)
+        allowNonSimpleContentTypes = true
 
         allowHost("kaloo-frontend-production.up.railway.app", schemes = listOf("https"))
         allowHost("localhost:8080")
