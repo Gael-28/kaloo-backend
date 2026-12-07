@@ -16,10 +16,13 @@ object UsersTable : Table("users") {
     val username = varchar("username", 50).uniqueIndex()
     val password = varchar("password", 100)
     val role = varchar("role", 20)
+    val nombre = varchar("nombre", 100).default("Usuario Kaloo")
+    val objetivo = varchar("objetivo", 100).default("Mantenimiento")
+    val peso = double("peso").default(70.0)
+    val altura = double("altura").default(1.70)
 
     override val primaryKey = PrimaryKey(id)
 }
-
 object DatabaseFactory {
     fun init() {
         val database = Database.connect(createHikariDataSource())

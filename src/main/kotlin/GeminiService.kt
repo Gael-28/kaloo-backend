@@ -61,7 +61,7 @@ class GeminiService(private val apiKey: String) {
             return "Error: Configura tu API Key de Gemini en application.yaml"
         }
 
-        val url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent?key=$apiKey"
+        val url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=$apiKey"
 
         return try {
             val httpResponse: HttpResponse = client.post(url) {
