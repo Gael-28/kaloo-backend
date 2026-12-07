@@ -19,4 +19,9 @@ fun Application.configureHttp() {
         allowHost("kaloo-frontend.onrender.com", schemes = listOf("https"))
         allowHost("localhost:8080")
     }
+
+    intercept(ApplicationCallPipeline.Plugins) {
+        call.response.headers.append(HttpHeaders.CacheControl, "no-transform")
+        proceed()
+    }
 }
