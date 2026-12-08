@@ -729,7 +729,7 @@ fun Application.configureRouting() {
             call.respond(HttpStatusCode.OK, analytics)
         }
 
-        // Consultas reales entre alumnos y entrenadores
+        // Consultas reales entre alumnos y entrenadores (un único hilo por cliente)
         get("/api/coach/questions") {
             val list = synchronized(coachLock) {
                 coachQuestionsList.reversed()
@@ -737,43 +737,87 @@ fun Application.configureRouting() {
             call.respond(HttpStatusCode.OK, list)
         }
 
+        // Crear o continuar la conversación única del cliente
         post("/api/coach/questions") {
             val req = call.receive<CreateCoachQuestionRequest>()
-            if (req.clientUsername.isBlank() || req.question.isBlank()) {
-                call.respond(HttpStatusCode.BadRequest, ApiResponse(false, "Escribe tu consulta"))
+            val cleanUser = req.clientUsername.trim()
+            val cleanName = req.clientName.trim().ifBlank { cleanUser }
+            val cleanText = req.question.trim()
+
+            if (cleanUser.isBlank() || cleanText.isBlank()) {
+                call.respond(HttpStatusCode.BadRequest, ApiResponse(false, "Mensaje vacío"))
                 return@post
             }
-            val nowText = OffsetDateTime.now(appZone)
-                .format(DateTimeFormatter.ofPattern("dd/MM/yyyy HH:mm"))
 
-            val item = CoachQuestionItem(
-                id = UUID.randomUUID().toString(),
-                clientUsername = req.clientUsername.trim(),
-                clientName = req.clientName.trim().ifBlank { req.clientUsername.trim() },
-                question = req.question.trim(),
-                answer = null,
-                answeredBy = null,
-                createdAt = nowText
-            )
+            val nowStr = OffsetDateTime.now(appZone).format(DateTimeFormatter.ofPattern("dd/MM/yyyy HH:mm"))
+
             synchronized(coachLock) {
-                coachQuestionsList.add(item)
+                val existingItems = coachQuestionsList.filter {
+                    it.clientUsername.equals(cleanUser, ignoreCase = true)
+                }
+
+                if (existingItems.isNotEmpty()) {
+                    val baseItem = existingItems.first()
+                    val mergedHistory = existingItems.joinToString("\n") { it.question }
+                    val updatedHistory = "$mergedHistory\n$cleanName: $cleanText"
+
+                    coachQuestionsList.removeAll {
+                        it.clientUsername.equals(cleanUser, ignoreCase = true)
+                    }
+                    coachQuestionsList.add(
+                        baseItem.copy(
+                            clientName = cleanName,
+                            question = updatedHistory,
+                            answer = null, // Marca la conversación como pendiente para el entrenador
+                            createdAt = nowStr
+                        )
+                    )
+                } else {
+                    coachQuestionsList.add(
+                        CoachQuestionItem(
+                            id = UUID.randomUUID().toString(),
+                            clientUsername = cleanUser,
+                            clientName = cleanName,
+                            question = "$cleanName: $cleanText",
+                            answer = null,
+                            answeredBy = null,
+                            createdAt = nowStr
+                        )
+                    )
+                }
                 saveCoachQuestions()
             }
-            call.respond(HttpStatusCode.OK, item)
+
+            call.respond(HttpStatusCode.OK, ApiResponse(true, "Mensaje enviado"))
         }
 
+        // Responder dentro de la misma conversación
         post("/api/coach/questions/reply") {
             val req = call.receive<ReplyCoachQuestionRequest>()
-            if (req.questionId.isBlank() || req.answer.isBlank()) {
-                call.respond(HttpStatusCode.BadRequest, ApiResponse(false, "La respuesta no puede estar vacía"))
+            val qId = req.questionId.trim()
+            val cleanCoach = req.coachUsername.trim()
+            val cleanReply = req.answer.trim()
+
+            if (qId.isBlank() || cleanReply.isBlank()) {
+                call.respond(HttpStatusCode.BadRequest, ApiResponse(false, "Respuesta vacía"))
                 return@post
             }
+
+            val nowStr = OffsetDateTime.now(appZone).format(DateTimeFormatter.ofPattern("dd/MM/yyyy HH:mm"))
+
             val updated = synchronized(coachLock) {
-                val idx = coachQuestionsList.indexOfFirst { it.id == req.questionId }
-                if (idx >= 0) {
-                    coachQuestionsList[idx] = coachQuestionsList[idx].copy(
-                        answer = req.answer.trim(),
-                        answeredBy = req.coachUsername.trim()
+                val index = coachQuestionsList.indexOfFirst { it.id == qId }
+                if (index != -1) {
+                    val existing = coachQuestionsList[index]
+                    val updatedHistory = "${existing.question}\nEntrenador (@$cleanCoach): $cleanReply"
+                    coachQuestionsList.removeAt(index)
+                    coachQuestionsList.add(
+                        existing.copy(
+                            question = updatedHistory,
+                            answer = cleanReply,
+                            answeredBy = cleanCoach,
+                            createdAt = nowStr
+                        )
                     )
                     saveCoachQuestions()
                     true
@@ -781,10 +825,11 @@ fun Application.configureRouting() {
                     false
                 }
             }
+
             if (updated) {
                 call.respond(HttpStatusCode.OK, ApiResponse(true, "Respuesta enviada"))
             } else {
-                call.respond(HttpStatusCode.NotFound, ApiResponse(false, "Consulta no encontrada"))
+                call.respond(HttpStatusCode.NotFound, ApiResponse(false, "Conversación no encontrada"))
             }
         }
 
