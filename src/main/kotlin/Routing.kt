@@ -7,6 +7,8 @@ import io.ktor.server.request.*
 import io.ktor.server.response.*
 import io.ktor.server.routing.*
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.json.Json
 import org.jetbrains.exposed.sql.SqlExpressionBuilder.eq
 import org.jetbrains.exposed.sql.and
 import org.jetbrains.exposed.sql.deleteWhere
@@ -14,6 +16,11 @@ import org.jetbrains.exposed.sql.insert
 import org.jetbrains.exposed.sql.selectAll
 import org.jetbrains.exposed.sql.transactions.transaction
 import org.jetbrains.exposed.sql.update
+import java.io.File
+import java.time.OffsetDateTime
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.UUID
 
 @Serializable
 data class LoginRequest(val username: String, val password: String)
@@ -114,6 +121,51 @@ data class AiRecommendResponse(
     val respuesta: String
 )
 
+@Serializable
+data class CoachQuestionItem(
+    val id: String,
+    val clientUsername: String,
+    val clientName: String,
+    val question: String,
+    val answer: String? = null,
+    val answeredBy: String? = null,
+    val createdAt: String
+)
+
+@Serializable
+data class CreateCoachQuestionRequest(
+    val clientUsername: String,
+    val clientName: String,
+    val question: String
+)
+
+@Serializable
+data class ReplyCoachQuestionRequest(
+    val questionId: String,
+    val coachUsername: String,
+    val answer: String
+)
+
+private val coachZone: ZoneId = ZoneId.of("America/Mexico_City")
+private val coachJson = Json { prettyPrint = true; ignoreUnknownKeys = true; encodeDefaults = true }
+private val coachLock = Any()
+private val coachQuestionsFile = File("data").apply { mkdirs() }.let { File(it, "coach_questions.json") }
+private val coachQuestionsSerializer = ListSerializer(CoachQuestionItem.serializer())
+
+private val coachQuestionsList: MutableList<CoachQuestionItem> by lazy {
+    if (coachQuestionsFile.exists()) {
+        runCatching {
+            coachJson.decodeFromString(coachQuestionsSerializer, coachQuestionsFile.readText()).toMutableList()
+        }.getOrElse { mutableListOf() }
+    } else {
+        mutableListOf()
+    }
+}
+
+private fun saveCoachQuestions() {
+    coachQuestionsFile.writeText(coachJson.encodeToString(coachQuestionsSerializer, coachQuestionsList))
+}
+
 private fun slugifyUsername(raw: String): String {
     val replacements = mapOf(
         'á' to 'a', 'é' to 'e', 'í' to 'i', 'ó' to 'o', 'ú' to 'u',
@@ -160,7 +212,7 @@ fun Application.configureRouting() {
             }
         }
 
-        // Lista real de usuarios registrados en Neon para el Panel de Administrador
+        // Lista real de usuarios en Neon
         get("/api/admin/users") {
             val users = transaction {
                 UsersTable.selectAll()
@@ -180,7 +232,6 @@ fun Application.configureRouting() {
             call.respond(HttpStatusCode.OK, users)
         }
 
-        // Cambiar el rol de un usuario (CLIENTE / ENTRENADOR / ADMIN)
         post("/api/admin/users/role") {
             val req = call.receive<UpdateUserRoleRequest>()
             val cleanUser = req.username.trim()
@@ -199,7 +250,6 @@ fun Application.configureRouting() {
             }
         }
 
-        // Eliminar un usuario desde el Panel de Administrador
         post("/api/admin/users/delete") {
             val req = call.receive<DeleteUserRequest>()
             val cleanUser = req.username.trim()
@@ -217,6 +267,65 @@ fun Application.configureRouting() {
                 call.respond(HttpStatusCode.OK, ApiResponse(true, "Usuario eliminado"))
             } else {
                 call.respond(HttpStatusCode.NotFound, ApiResponse(false, "Usuario no encontrado"))
+            }
+        }
+
+        // Consultas reales entre alumnos y entrenadores
+        get("/api/coach/questions") {
+            val list = synchronized(coachLock) {
+                coachQuestionsList.reversed()
+            }
+            call.respond(HttpStatusCode.OK, list)
+        }
+
+        post("/api/coach/questions") {
+            val req = call.receive<CreateCoachQuestionRequest>()
+            if (req.clientUsername.isBlank() || req.question.isBlank()) {
+                call.respond(HttpStatusCode.BadRequest, ApiResponse(false, "Escribe tu consulta"))
+                return@post
+            }
+            val nowText = OffsetDateTime.now(coachZone)
+                .format(DateTimeFormatter.ofPattern("dd/MM/yyyy HH:mm"))
+
+            val item = CoachQuestionItem(
+                id = UUID.randomUUID().toString(),
+                clientUsername = req.clientUsername.trim(),
+                clientName = req.clientName.trim().ifBlank { req.clientUsername.trim() },
+                question = req.question.trim(),
+                answer = null,
+                answeredBy = null,
+                createdAt = nowText
+            )
+            synchronized(coachLock) {
+                coachQuestionsList.add(item)
+                saveCoachQuestions()
+            }
+            call.respond(HttpStatusCode.OK, item)
+        }
+
+        post("/api/coach/questions/reply") {
+            val req = call.receive<ReplyCoachQuestionRequest>()
+            if (req.questionId.isBlank() || req.answer.isBlank()) {
+                call.respond(HttpStatusCode.BadRequest, ApiResponse(false, "La respuesta no puede estar vacía"))
+                return@post
+            }
+            val updated = synchronized(coachLock) {
+                val idx = coachQuestionsList.indexOfFirst { it.id == req.questionId }
+                if (idx >= 0) {
+                    coachQuestionsList[idx] = coachQuestionsList[idx].copy(
+                        answer = req.answer.trim(),
+                        answeredBy = req.coachUsername.trim()
+                    )
+                    saveCoachQuestions()
+                    true
+                } else {
+                    false
+                }
+            }
+            if (updated) {
+                call.respond(HttpStatusCode.OK, ApiResponse(true, "Respuesta enviada"))
+            } else {
+                call.respond(HttpStatusCode.NotFound, ApiResponse(false, "Consulta no encontrada"))
             }
         }
 
@@ -351,10 +460,8 @@ fun Application.configureRouting() {
             val req = call.receive<RegisterRequest>()
             val cleanUser = req.username.trim()
             val cleanPass = req.password.trim()
-            val cleanRole = when (req.role.trim().uppercase()) {
-                "ENTRENADOR", "COACH" -> "ENTRENADOR"
-                else -> "CLIENTE"
-            }
+            val isTrainer = req.role.trim().uppercase() in listOf("ENTRENADOR", "COACH")
+            val cleanRole = if (isTrainer) "ENTRENADOR" else "CLIENTE"
 
             if (cleanUser.isBlank() || cleanPass.isBlank()) {
                 call.respond(
@@ -374,9 +481,9 @@ fun Application.configureRouting() {
                     it[password] = cleanPass
                     it[role] = cleanRole
                     it[nombre] = req.nombre.trim().ifBlank { cleanUser }
-                    it[objetivo] = req.objetivo.trim().ifBlank { "Mantenimiento" }
-                    it[peso] = req.peso
-                    it[altura] = req.altura
+                    it[objetivo] = if (isTrainer) "Entrenador" else req.objetivo.trim().ifBlank { "Mantenimiento" }
+                    it[peso] = if (isTrainer) 0.0 else req.peso
+                    it[altura] = if (isTrainer) 0.0 else req.altura
                 }
                 true
             }
