@@ -20,11 +20,12 @@ class GeminiService(private val apiKey: String) {
 
     private val json = Json { ignoreUnknownKeys = true }
 
-    // Si un modelo tiene alta demanda (HTTP 503/429), pasa automáticamente al siguiente
-    private val models = listOf(
-        "gemini-2.5-flash",
-        "gemini-2.5-flash-lite",
-        "gemini-2.0-flash"
+    // Lista de modelos en orden de prioridad; si uno devuelve 404 o 503, pasa al siguiente
+    private val endpoints = listOf(
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent",
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash-lite:generateContent",
+        "https://generativelanguage.googleapis.com/v1/models/gemini-1.5-flash:generateContent"
     )
 
     suspend fun generateContent(prompt: String): String {
@@ -44,13 +45,12 @@ class GeminiService(private val apiKey: String) {
             }
         }.toString()
 
-        var lastError = "El asistente tiene alta demanda en este momento. Intenta de nuevo en unos segundos."
+        var lastError = "El asistente IA está saturado en este momento. Intenta de nuevo en unos segundos."
 
-        for (model in models) {
+        for (baseEndpoint in endpoints) {
             repeat(2) { attempt ->
                 try {
-                    val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey"
-                    val response: HttpResponse = client.post(url) {
+                    val response: HttpResponse = client.post("$baseEndpoint?key=$apiKey") {
                         contentType(ContentType.Application.Json)
                         setBody(payload)
                     }
@@ -70,15 +70,16 @@ class GeminiService(private val apiKey: String) {
                         if (!text.isNullOrBlank()) {
                             return text.trim()
                         }
-                    } else if (response.status.value in listOf(429, 500, 503, 504)) {
-                        lastError = "El Coach IA está saturado temporalmente (HTTP ${response.status.value}). Intenta de nuevo en unos segundos."
-                        delay(800L * (attempt + 1))
+                    } else if (response.status.value in listOf(400, 403)) {
+                        return "Error de clave API de Gemini (HTTP ${response.status.value}). Revisa GEMINI_API_KEY en Render."
                     } else {
-                        return "No se pudo generar la respuesta (HTTP ${response.status.value})."
+                        // Ante 404, 429, 500, 503 o 504 prueba el siguiente modelo
+                        lastError = "El Coach IA está ocupado temporalmente (HTTP ${response.status.value}). Intenta de nuevo."
+                        delay(500L * (attempt + 1))
                     }
                 } catch (_: Exception) {
                     lastError = "Error de conexión con el servicio de IA. Intenta de nuevo."
-                    delay(600L)
+                    delay(500L)
                 }
             }
         }
