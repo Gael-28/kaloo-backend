@@ -60,6 +60,23 @@ data class UsernameAvailabilityResponse(
 )
 
 @Serializable
+data class RecoverUsernameRequest(val nombre: String)
+
+@Serializable
+data class RecoverUsernameResponse(
+    val success: Boolean,
+    val usernames: List<String> = emptyList(),
+    val message: String
+)
+
+@Serializable
+data class ResetPasswordRequest(
+    val username: String,
+    val nombre: String,
+    val newPassword: String
+)
+
+@Serializable
 data class AiRecommendRequest(
     val username: String,
     val tipo: String,
@@ -118,7 +135,94 @@ fun Application.configureRouting() {
             }
         }
 
-        // Verifica disponibilidad del usuario y sugiere uno único basado en el nombre
+        // Recuperar usuario(s) mediante el nombre registrado
+        post("/api/auth/recover-username") {
+            val req = call.receive<RecoverUsernameRequest>()
+            val cleanName = req.nombre.trim()
+
+            if (cleanName.isBlank()) {
+                call.respond(
+                    HttpStatusCode.OK,
+                    RecoverUsernameResponse(false, emptyList(), "Ingresa tu nombre completo")
+                )
+                return@post
+            }
+
+            val foundUsers = transaction {
+                UsersTable.selectAll()
+                    .filter { it[UsersTable.nombre].trim().equals(cleanName, ignoreCase = true) }
+                    .map { it[UsersTable.username] }
+            }
+
+            if (foundUsers.isNotEmpty()) {
+                call.respond(
+                    HttpStatusCode.OK,
+                    RecoverUsernameResponse(
+                        success = true,
+                        usernames = foundUsers,
+                        message = "Cuenta encontrada"
+                    )
+                )
+            } else {
+                call.respond(
+                    HttpStatusCode.OK,
+                    RecoverUsernameResponse(
+                        success = false,
+                        usernames = emptyList(),
+                        message = "No encontramos ninguna cuenta con ese nombre"
+                    )
+                )
+            }
+        }
+
+        // Restablecer contraseña verificando usuario + nombre registrado
+        post("/api/auth/reset-password") {
+            val req = call.receive<ResetPasswordRequest>()
+            val cleanUser = req.username.trim().removePrefix("@")
+            val cleanName = req.nombre.trim()
+            val cleanNewPass = req.newPassword.trim()
+
+            if (cleanUser.isBlank() || cleanName.isBlank() || cleanNewPass.isBlank()) {
+                call.respond(
+                    HttpStatusCode.OK,
+                    AuthResponse(success = false, message = "Completa todos los campos")
+                )
+                return@post
+            }
+
+            val exactUsername = transaction {
+                val match = UsersTable.selectAll().firstOrNull {
+                    it[UsersTable.username].equals(cleanUser, ignoreCase = true) &&
+                            it[UsersTable.nombre].trim().equals(cleanName, ignoreCase = true)
+                } ?: return@transaction null
+
+                val realUser = match[UsersTable.username]
+                UsersTable.update({ UsersTable.username eq realUser }) {
+                    it[password] = cleanNewPass
+                }
+                realUser
+            }
+
+            if (exactUsername != null) {
+                call.respond(
+                    HttpStatusCode.OK,
+                    AuthResponse(
+                        success = true,
+                        username = exactUsername,
+                        message = "Contraseña actualizada. Ya puedes iniciar sesión."
+                    )
+                )
+            } else {
+                call.respond(
+                    HttpStatusCode.OK,
+                    AuthResponse(
+                        success = false,
+                        message = "El usuario y el nombre completo no coinciden"
+                    )
+                )
+            }
+        }
+
         get("/api/users/availability") {
             val requestedUser = call.request.queryParameters["username"].orEmpty().trim()
             val fullName = call.request.queryParameters["nombre"].orEmpty().trim()
@@ -231,7 +335,6 @@ fun Application.configureRouting() {
             }
         }
 
-        // Actualiza datos físicos y nombre manteniendo intacto el username único
         post("/api/user/update") {
             val req = call.receive<UpdateProfileRequest>()
             val cleanUser = req.username.trim()
