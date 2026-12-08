@@ -9,7 +9,10 @@ import io.ktor.server.routing.*
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
+import org.jetbrains.exposed.sql.SchemaUtils
+import org.jetbrains.exposed.sql.SortOrder
 import org.jetbrains.exposed.sql.SqlExpressionBuilder.eq
+import org.jetbrains.exposed.sql.Table
 import org.jetbrains.exposed.sql.and
 import org.jetbrains.exposed.sql.deleteWhere
 import org.jetbrains.exposed.sql.insert
@@ -17,10 +20,52 @@ import org.jetbrains.exposed.sql.selectAll
 import org.jetbrains.exposed.sql.transactions.transaction
 import org.jetbrains.exposed.sql.update
 import java.io.File
+import java.time.LocalDate
 import java.time.OffsetDateTime
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import java.time.format.TextStyle
+import java.time.temporal.ChronoUnit
+import java.util.Locale
 import java.util.UUID
+
+// Nuevas tablas en Neon (se crean automáticamente sin afectar UsersTable)
+object MembershipsTable : Table("kaloo_memberships") {
+    val username = varchar("username", 100).uniqueIndex()
+    val plan = varchar("plan", 50)
+    val startDate = varchar("start_date", 30)
+    val endDate = varchar("end_date", 30)
+    override val primaryKey = PrimaryKey(username)
+}
+
+object ClientPlansTable : Table("kaloo_client_plans") {
+    val id = integer("id").autoIncrement()
+    val clientUsername = varchar("client_username", 100)
+    val tipo = varchar("tipo", 30)
+    val title = varchar("title", 200)
+    val content = text("content")
+    val coachNote = text("coach_note")
+    val sender = varchar("sender", 100)
+    val createdAt = varchar("created_at", 40)
+    override val primaryKey = PrimaryKey(id)
+}
+
+object RoutineCalendarTable : Table("kaloo_routine_calendar") {
+    val id = integer("id").autoIncrement()
+    val username = varchar("username", 100)
+    val dateStr = varchar("date_str", 20)
+    val routineTitle = varchar("routine_title", 150)
+    val notes = text("notes")
+    val completed = bool("completed").default(false)
+    override val primaryKey = PrimaryKey(id)
+}
+
+object AttendanceLogsTable : Table("kaloo_attendance_logs") {
+    val id = integer("id").autoIncrement()
+    val username = varchar("username", 100)
+    val dateStr = varchar("date_str", 20)
+    override val primaryKey = PrimaryKey(id)
+}
 
 @Serializable
 data class LoginRequest(val username: String, val password: String)
@@ -41,7 +86,92 @@ data class RegisterRequest(
     val role: String = "CLIENTE",
     val objetivo: String = "Mantenimiento",
     val peso: Double = 70.0,
-    val altura: Double = 1.70
+    val altura: Double = 1.70,
+    val membresia: String = "Mensual"
+)
+
+@Serializable
+data class MembershipStatusResponse(
+    val username: String,
+    val plan: String,
+    val startDate: String,
+    val endDate: String,
+    val daysRemaining: Long,
+    val isExpiringSoon: Boolean,
+    val isExpired: Boolean,
+    val notificationMessage: String? = null
+)
+
+@Serializable
+data class RenewMembershipRequest(
+    val username: String,
+    val plan: String
+)
+
+@Serializable
+data class SavedPlanItem(
+    val id: Int,
+    val clientUsername: String,
+    val tipo: String,
+    val title: String,
+    val content: String,
+    val coachNote: String,
+    val sender: String,
+    val createdAt: String
+)
+
+@Serializable
+data class SavePlanRequest(
+    val clientUsername: String,
+    val tipo: String,
+    val title: String,
+    val content: String,
+    val coachNote: String = "",
+    val sender: String = "Coach IA"
+)
+
+@Serializable
+data class DeleteIdRequest(val id: Int)
+
+@Serializable
+data class CalendarRoutineItem(
+    val id: Int,
+    val username: String,
+    val dateStr: String,
+    val routineTitle: String,
+    val notes: String,
+    val completed: Boolean
+)
+
+@Serializable
+data class SaveCalendarRoutineRequest(
+    val username: String,
+    val dateStr: String,
+    val routineTitle: String,
+    val notes: String = ""
+)
+
+@Serializable
+data class AttendanceDayMetric(
+    val dateStr: String,
+    val label: String,
+    val count: Int
+)
+
+@Serializable
+data class ClientAttendanceMetric(
+    val username: String,
+    val nombre: String,
+    val totalDays: Int
+)
+
+@Serializable
+data class AdminAnalyticsResponse(
+    val last7Days: List<AttendanceDayMetric>,
+    val topClients: List<ClientAttendanceMetric>,
+    val activeMemberships: Int,
+    val expiringSoonMemberships: Int,
+    val expiredMemberships: Int
 )
 
 @Serializable
@@ -70,7 +200,10 @@ data class AdminUserItem(
     val role: String,
     val objetivo: String,
     val peso: Double,
-    val altura: Double
+    val altura: Double,
+    val membershipPlan: String = "Mensual",
+    val membershipEndDate: String = "",
+    val daysRemaining: Long = 30
 )
 
 @Serializable
@@ -146,7 +279,7 @@ data class ReplyCoachQuestionRequest(
     val answer: String
 )
 
-private val coachZone: ZoneId = ZoneId.of("America/Mexico_City")
+private val appZone: ZoneId = ZoneId.of("America/Mexico_City")
 private val coachJson = Json { prettyPrint = true; ignoreUnknownKeys = true; encodeDefaults = true }
 private val coachLock = Any()
 private val coachQuestionsFile = File("data").apply { mkdirs() }.let { File(it, "coach_questions.json") }
@@ -166,6 +299,48 @@ private fun saveCoachQuestions() {
     coachQuestionsFile.writeText(coachJson.encodeToString(coachQuestionsSerializer, coachQuestionsList))
 }
 
+private fun planDurationDays(planName: String): Long {
+    return when (planName.trim().lowercase()) {
+        "visita" -> 1L
+        "semanal" -> 7L
+        "anual" -> 365L
+        else -> 30L
+    }
+}
+
+private fun normalizePlanName(raw: String): String {
+    return when (raw.trim().lowercase()) {
+        "visita" -> "Visita"
+        "semanal" -> "Semanal"
+        "anual" -> "Anual"
+        else -> "Mensual"
+    }
+}
+
+private fun buildMembershipStatus(username: String, plan: String, startStr: String, endStr: String): MembershipStatusResponse {
+    val today = LocalDate.now(appZone)
+    val endDate = runCatching { LocalDate.parse(endStr) }.getOrElse { today.plusDays(30) }
+    val daysRem = ChronoUnit.DAYS.between(today, endDate)
+    val expiringSoon = daysRem in 0L..1L
+    val expired = daysRem < 0L
+    val notif = when {
+        expired -> "Tu suscripción ($plan) venció el $endStr. Renuévala con el administrador."
+        daysRem == 1L -> "¡Aviso importante! Falta 1 día para que venza tu suscripción ($plan)."
+        daysRem == 0L -> "¡Aviso importante! Tu suscripción ($plan) vence hoy ($endStr)."
+        else -> null
+    }
+    return MembershipStatusResponse(
+        username = username,
+        plan = plan,
+        startDate = startStr,
+        endDate = endStr,
+        daysRemaining = daysRem,
+        isExpiringSoon = expiringSoon,
+        isExpired = expired,
+        notificationMessage = notif
+    )
+}
+
 private fun slugifyUsername(raw: String): String {
     val replacements = mapOf(
         'á' to 'a', 'é' to 'e', 'í' to 'i', 'ó' to 'o', 'ú' to 'u',
@@ -182,6 +357,17 @@ private fun slugifyUsername(raw: String): String {
 
 fun Application.configureRouting() {
     val geminiService = GeminiService(System.getenv("GEMINI_API_KEY") ?: "")
+
+    runCatching {
+        transaction {
+            SchemaUtils.create(
+                MembershipsTable,
+                ClientPlansTable,
+                RoutineCalendarTable,
+                AttendanceLogsTable
+            )
+        }
+    }
 
     routing {
         post("/login") {
@@ -212,20 +398,33 @@ fun Application.configureRouting() {
             }
         }
 
-        // Lista real de usuarios en Neon
+        // Lista real de usuarios con estado de membresía
         get("/api/admin/users") {
             val users = transaction {
+                val membershipsByUser = MembershipsTable.selectAll().associateBy { it[MembershipsTable.username] }
+                val today = LocalDate.now(appZone)
+
                 UsersTable.selectAll()
                     .orderBy(UsersTable.id)
-                    .map {
+                    .map { row ->
+                        val uname = row[UsersTable.username]
+                        val mem = membershipsByUser[uname]
+                        val plan = mem?.get(MembershipsTable.plan) ?: "Mensual"
+                        val endStr = mem?.get(MembershipsTable.endDate) ?: today.plusDays(30).toString()
+                        val endLocal = runCatching { LocalDate.parse(endStr) }.getOrElse { today.plusDays(30) }
+                        val daysRem = ChronoUnit.DAYS.between(today, endLocal)
+
                         AdminUserItem(
-                            id = it[UsersTable.id],
-                            username = it[UsersTable.username],
-                            nombre = it[UsersTable.nombre],
-                            role = it[UsersTable.role],
-                            objetivo = it[UsersTable.objetivo],
-                            peso = it[UsersTable.peso],
-                            altura = it[UsersTable.altura]
+                            id = row[UsersTable.id],
+                            username = uname,
+                            nombre = row[UsersTable.nombre],
+                            role = row[UsersTable.role],
+                            objetivo = row[UsersTable.objetivo],
+                            peso = row[UsersTable.peso],
+                            altura = row[UsersTable.altura],
+                            membershipPlan = plan,
+                            membershipEndDate = endStr,
+                            daysRemaining = daysRem
                         )
                     }
             }
@@ -260,6 +459,7 @@ fun Application.configureRouting() {
             }
 
             val deleted = transaction {
+                MembershipsTable.deleteWhere { MembershipsTable.username eq cleanUser }
                 UsersTable.deleteWhere { UsersTable.username eq cleanUser } > 0
             }
 
@@ -268,6 +468,263 @@ fun Application.configureRouting() {
             } else {
                 call.respond(HttpStatusCode.NotFound, ApiResponse(false, "Usuario no encontrado"))
             }
+        }
+
+        // Membresías y notificaciones
+        get("/api/membership/{username}") {
+            val uname = call.parameters["username"].orEmpty().trim()
+            val status = transaction {
+                val today = LocalDate.now(appZone)
+                val existing = MembershipsTable.selectAll()
+                    .where { MembershipsTable.username eq uname }
+                    .singleOrNull()
+
+                if (existing != null) {
+                    buildMembershipStatus(
+                        username = uname,
+                        plan = existing[MembershipsTable.plan],
+                        startStr = existing[MembershipsTable.startDate],
+                        endStr = existing[MembershipsTable.endDate]
+                    )
+                } else {
+                    val startStr = today.toString()
+                    val endStr = today.plusDays(30).toString()
+                    MembershipsTable.insert {
+                        it[username] = uname
+                        it[plan] = "Mensual"
+                        it[startDate] = startStr
+                        it[endDate] = endStr
+                    }
+                    buildMembershipStatus(uname, "Mensual", startStr, endStr)
+                }
+            }
+            call.respond(HttpStatusCode.OK, status)
+        }
+
+        post("/api/membership/renew") {
+            val req = call.receive<RenewMembershipRequest>()
+            val uname = req.username.trim()
+            val cleanPlan = normalizePlanName(req.plan)
+            val today = LocalDate.now(appZone)
+            val startStr = today.toString()
+            val endStr = today.plusDays(planDurationDays(cleanPlan)).toString()
+
+            val status = transaction {
+                val exists = MembershipsTable.selectAll().any { it[MembershipsTable.username] == uname }
+                if (exists) {
+                    MembershipsTable.update({ MembershipsTable.username eq uname }) {
+                        it[plan] = cleanPlan
+                        it[startDate] = startStr
+                        it[endDate] = endStr
+                    }
+                } else {
+                    MembershipsTable.insert {
+                        it[username] = uname
+                        it[plan] = cleanPlan
+                        it[startDate] = startStr
+                        it[endDate] = endStr
+                    }
+                }
+                buildMembershipStatus(uname, cleanPlan, startStr, endStr)
+            }
+            call.respond(HttpStatusCode.OK, status)
+        }
+
+        // Guardar dietas/rutinas recomendadas por IA o enviadas por el Entrenador
+        get("/api/plans/{username}") {
+            val uname = call.parameters["username"].orEmpty().trim()
+            val list = transaction {
+                ClientPlansTable.selectAll()
+                    .where { ClientPlansTable.clientUsername eq uname }
+                    .orderBy(ClientPlansTable.id, SortOrder.DESC)
+                    .map {
+                        SavedPlanItem(
+                            id = it[ClientPlansTable.id],
+                            clientUsername = it[ClientPlansTable.clientUsername],
+                            tipo = it[ClientPlansTable.tipo],
+                            title = it[ClientPlansTable.title],
+                            content = it[ClientPlansTable.content],
+                            coachNote = it[ClientPlansTable.coachNote],
+                            sender = it[ClientPlansTable.sender],
+                            createdAt = it[ClientPlansTable.createdAt]
+                        )
+                    }
+            }
+            call.respond(HttpStatusCode.OK, list)
+        }
+
+        post("/api/plans/save") {
+            val req = call.receive<SavePlanRequest>()
+            if (req.clientUsername.isBlank() || req.content.isBlank()) {
+                call.respond(HttpStatusCode.BadRequest, ApiResponse(false, "Contenido vacío"))
+                return@post
+            }
+            val nowStr = OffsetDateTime.now(appZone).format(DateTimeFormatter.ofPattern("dd/MM/yyyy HH:mm"))
+            transaction {
+                ClientPlansTable.insert {
+                    it[clientUsername] = req.clientUsername.trim()
+                    it[tipo] = req.tipo.trim().uppercase()
+                    it[title] = req.title.trim().ifBlank { "Plan personalizado" }
+                    it[content] = req.content.trim()
+                    it[coachNote] = req.coachNote.trim()
+                    it[sender] = req.sender.trim().ifBlank { "Coach IA" }
+                    it[createdAt] = nowStr
+                }
+            }
+            call.respond(HttpStatusCode.OK, ApiResponse(true, "Plan guardado correctamente"))
+        }
+
+        post("/api/plans/delete") {
+            val req = call.receive<DeleteIdRequest>()
+            transaction {
+                ClientPlansTable.deleteWhere { ClientPlansTable.id eq req.id }
+            }
+            call.respond(HttpStatusCode.OK, ApiResponse(true, "Plan eliminado"))
+        }
+
+        // Calendario de rutinas del cliente
+        get("/api/calendar/{username}") {
+            val uname = call.parameters["username"].orEmpty().trim()
+            val items = transaction {
+                RoutineCalendarTable.selectAll()
+                    .where { RoutineCalendarTable.username eq uname }
+                    .orderBy(RoutineCalendarTable.id, SortOrder.ASC)
+                    .map {
+                        CalendarRoutineItem(
+                            id = it[RoutineCalendarTable.id],
+                            username = it[RoutineCalendarTable.username],
+                            dateStr = it[RoutineCalendarTable.dateStr],
+                            routineTitle = it[RoutineCalendarTable.routineTitle],
+                            notes = it[RoutineCalendarTable.notes],
+                            completed = it[RoutineCalendarTable.completed]
+                        )
+                    }
+            }
+            call.respond(HttpStatusCode.OK, items)
+        }
+
+        post("/api/calendar/save") {
+            val req = call.receive<SaveCalendarRoutineRequest>()
+            if (req.username.isBlank() || req.dateStr.isBlank() || req.routineTitle.isBlank()) {
+                call.respond(HttpStatusCode.BadRequest, ApiResponse(false, "Datos incompletos"))
+                return@post
+            }
+            transaction {
+                RoutineCalendarTable.insert {
+                    it[username] = req.username.trim()
+                    it[dateStr] = req.dateStr.trim()
+                    it[routineTitle] = req.routineTitle.trim()
+                    it[notes] = req.notes.trim()
+                    it[completed] = false
+                }
+            }
+            call.respond(HttpStatusCode.OK, ApiResponse(true, "Rutina agendada en calendario"))
+        }
+
+        post("/api/calendar/toggle") {
+            val req = call.receive<DeleteIdRequest>()
+            transaction {
+                val current = RoutineCalendarTable.selectAll()
+                    .where { RoutineCalendarTable.id eq req.id }
+                    .singleOrNull()
+                if (current != null) {
+                    val nextVal = !current[RoutineCalendarTable.completed]
+                    RoutineCalendarTable.update({ RoutineCalendarTable.id eq req.id }) {
+                        it[completed] = nextVal
+                    }
+                }
+            }
+            call.respond(HttpStatusCode.OK, ApiResponse(true, "Estado actualizado"))
+        }
+
+        post("/api/calendar/delete") {
+            val req = call.receive<DeleteIdRequest>()
+            transaction {
+                RoutineCalendarTable.deleteWhere { RoutineCalendarTable.id eq req.id }
+            }
+            call.respond(HttpStatusCode.OK, ApiResponse(true, "Rutina eliminada del calendario"))
+        }
+
+        // Registro de asistencia para analítica y gráficas del administrador
+        post("/api/attendance/checkin") {
+            val req = call.receive<DeleteUserRequest>()
+            val uname = req.username.trim()
+            val todayStr = LocalDate.now(appZone).toString()
+
+            if (uname.isNotBlank()) {
+                transaction {
+                    val alreadyLogged = AttendanceLogsTable.selectAll()
+                        .any { it[AttendanceLogsTable.username] == uname && it[AttendanceLogsTable.dateStr] == todayStr }
+                    if (!alreadyLogged) {
+                        AttendanceLogsTable.insert {
+                            it[username] = uname
+                            it[dateStr] = todayStr
+                        }
+                    }
+                }
+            }
+            call.respond(HttpStatusCode.OK, ApiResponse(true, "Asistencia registrada"))
+        }
+
+        get("/api/admin/analytics") {
+            val analytics = transaction {
+                val today = LocalDate.now(appZone)
+                val logs = AttendanceLogsTable.selectAll().map {
+                    it[AttendanceLogsTable.username] to it[AttendanceLogsTable.dateStr]
+                }
+                val localeEs = Locale("es", "MX")
+
+                val last7 = (6L downTo 0L).map { offset ->
+                    val day = today.minusDays(offset)
+                    val dStr = day.toString()
+                    val dayLabel = day.dayOfWeek.getDisplayName(TextStyle.SHORT, localeEs)
+                        .replace(".", "")
+                        .replaceFirstChar { it.uppercase() }
+                    val count = logs.count { it.second == dStr }
+                    AttendanceDayMetric(dateStr = dStr, label = dayLabel, count = count)
+                }
+
+                val clients = UsersTable.selectAll().filter {
+                    it[UsersTable.role].uppercase() !in listOf("ADMIN", "ADMINISTRADOR", "ENTRENADOR", "COACH")
+                }
+
+                val topClients = clients.map { row ->
+                    val uname = row[UsersTable.username]
+                    val nombre = row[UsersTable.nombre]
+                    val daysCount = logs.count { it.first == uname }
+                    ClientAttendanceMetric(username = uname, nombre = nombre, totalDays = daysCount)
+                }.sortedByDescending { it.totalDays }
+
+                val memberships = MembershipsTable.selectAll().associateBy { it[MembershipsTable.username] }
+                var activeCount = 0
+                var expiringCount = 0
+                var expiredCount = 0
+
+                clients.forEach { row ->
+                    val uname = row[UsersTable.username]
+                    val mem = memberships[uname]
+                    val endStr = mem?.get(MembershipsTable.endDate) ?: today.plusDays(30).toString()
+                    val endLocal = runCatching { LocalDate.parse(endStr) }.getOrElse { today.plusDays(30) }
+                    val daysRem = ChronoUnit.DAYS.between(today, endLocal)
+                    when {
+                        daysRem < 0L -> expiredCount++
+                        daysRem in 0L..1L -> {
+                            activeCount++
+                            expiringCount++
+                        }
+                        else -> activeCount++
+                    }
+                }
+
+                AdminAnalyticsResponse(
+                    last7Days = last7,
+                    topClients = topClients,
+                    activeMemberships = activeCount,
+                    expiringSoonMemberships = expiringCount,
+                    expiredMemberships = expiredCount
+                )
+            }
+            call.respond(HttpStatusCode.OK, analytics)
         }
 
         // Consultas reales entre alumnos y entrenadores
@@ -284,7 +741,7 @@ fun Application.configureRouting() {
                 call.respond(HttpStatusCode.BadRequest, ApiResponse(false, "Escribe tu consulta"))
                 return@post
             }
-            val nowText = OffsetDateTime.now(coachZone)
+            val nowText = OffsetDateTime.now(appZone)
                 .format(DateTimeFormatter.ofPattern("dd/MM/yyyy HH:mm"))
 
             val item = CoachQuestionItem(
@@ -462,6 +919,7 @@ fun Application.configureRouting() {
             val cleanPass = req.password.trim()
             val isTrainer = req.role.trim().uppercase() in listOf("ENTRENADOR", "COACH")
             val cleanRole = if (isTrainer) "ENTRENADOR" else "CLIENTE"
+            val cleanPlan = normalizePlanName(req.membresia)
 
             if (cleanUser.isBlank() || cleanPass.isBlank()) {
                 call.respond(
@@ -484,6 +942,17 @@ fun Application.configureRouting() {
                     it[objetivo] = if (isTrainer) "Entrenador" else req.objetivo.trim().ifBlank { "Mantenimiento" }
                     it[peso] = if (isTrainer) 0.0 else req.peso
                     it[altura] = if (isTrainer) 0.0 else req.altura
+                }
+
+                if (!isTrainer) {
+                    val today = LocalDate.now(appZone)
+                    val end = today.plusDays(planDurationDays(cleanPlan))
+                    MembershipsTable.insert {
+                        it[username] = cleanUser
+                        it[plan] = cleanPlan
+                        it[startDate] = today.toString()
+                        it[endDate] = end.toString()
+                    }
                 }
                 true
             }
