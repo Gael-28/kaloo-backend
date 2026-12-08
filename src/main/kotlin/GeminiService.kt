@@ -1,90 +1,88 @@
 package com.kaloo
 
 import io.ktor.client.*
-import io.ktor.client.plugins.contentnegotiation.*
+import io.ktor.client.plugins.*
 import io.ktor.client.request.*
 import io.ktor.client.statement.*
 import io.ktor.http.*
-import io.ktor.serialization.kotlinx.json.*
-import kotlinx.serialization.Serializable
-import kotlinx.serialization.json.Json
-import io.ktor.client.plugins.HttpTimeout
-
-// --- Modelos para la REST API de Google Gemini ---
-
-@Serializable
-data class GeminiPart(val text: String)
-
-@Serializable
-data class GeminiContent(val parts: List<GeminiPart>)
-
-@Serializable
-data class GeminiRequest(val contents: List<GeminiContent>)
-
-@Serializable
-data class GeminiCandidate(val content: GeminiContent? = null)
-
-@Serializable
-data class GeminiErrorDetails(
-    val code: Int? = null,
-    val message: String? = null,
-    val status: String? = null
-)
-
-@Serializable
-data class GeminiResponse(
-    val candidates: List<GeminiCandidate>? = null,
-    val error: GeminiErrorDetails? = null
-)
-
-// --- Servicio HTTP ---
+import kotlinx.coroutines.delay
+import kotlinx.serialization.json.*
 
 class GeminiService(private val apiKey: String) {
+
     private val client = HttpClient {
-        install(ContentNegotiation) {
-            json(Json {
-                ignoreUnknownKeys = true
-                prettyPrint = true
-            })
-        }
-
-
         install(HttpTimeout) {
-            requestTimeoutMillis = 60_000
-            connectTimeoutMillis = 60_000
-            socketTimeoutMillis = 60_000
+            requestTimeoutMillis = 45_000
+            connectTimeoutMillis = 15_000
+            socketTimeoutMillis = 45_000
         }
     }
 
+    private val json = Json { ignoreUnknownKeys = true }
+
+    // Si un modelo tiene alta demanda (HTTP 503/429), pasa automáticamente al siguiente
+    private val models = listOf(
+        "gemini-2.5-flash",
+        "gemini-2.5-flash-lite",
+        "gemini-2.0-flash"
+    )
+
     suspend fun generateContent(prompt: String): String {
         if (apiKey.isBlank()) {
-            return "Error: Configura tu API Key de Gemini en application.yaml"
+            return "Error de configuración: Falta GEMINI_API_KEY en el servidor."
         }
 
-        val url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=$apiKey"
-
-        return try {
-            val httpResponse: HttpResponse = client.post(url) {
-                contentType(ContentType.Application.Json)
-                setBody(GeminiRequest(listOf(GeminiContent(listOf(GeminiPart(prompt))))))
+        val payload = buildJsonObject {
+            putJsonArray("contents") {
+                addJsonObject {
+                    putJsonArray("parts") {
+                        addJsonObject {
+                            put("text", prompt)
+                        }
+                    }
+                }
             }
+        }.toString()
 
-            val rawBody = httpResponse.bodyAsText()
+        var lastError = "El asistente tiene alta demanda en este momento. Intenta de nuevo en unos segundos."
 
-            if (!httpResponse.status.isSuccess()) {
-                val errorParsed = try {
-                    Json { ignoreUnknownKeys = true }.decodeFromString<GeminiResponse>(rawBody)
-                } catch (e: Exception) { null }
+        for (model in models) {
+            repeat(2) { attempt ->
+                try {
+                    val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey"
+                    val response: HttpResponse = client.post(url) {
+                        contentType(ContentType.Application.Json)
+                        setBody(payload)
+                    }
 
-                val message = errorParsed?.error?.message ?: rawBody
-                return "Error HTTP ${httpResponse.status.value}: $message"
+                    val bodyText = response.bodyAsText()
+
+                    if (response.status.isSuccess()) {
+                        val parsed = json.parseToJsonElement(bodyText).jsonObject
+                        val text = parsed["candidates"]
+                            ?.jsonArray?.firstOrNull()
+                            ?.jsonObject?.get("content")
+                            ?.jsonObject?.get("parts")
+                            ?.jsonArray?.firstOrNull()
+                            ?.jsonObject?.get("text")
+                            ?.jsonPrimitive?.contentOrNull
+
+                        if (!text.isNullOrBlank()) {
+                            return text.trim()
+                        }
+                    } else if (response.status.value in listOf(429, 500, 503, 504)) {
+                        lastError = "El Coach IA está saturado temporalmente (HTTP ${response.status.value}). Intenta de nuevo en unos segundos."
+                        delay(800L * (attempt + 1))
+                    } else {
+                        return "No se pudo generar la respuesta (HTTP ${response.status.value})."
+                    }
+                } catch (_: Exception) {
+                    lastError = "Error de conexión con el servicio de IA. Intenta de nuevo."
+                    delay(600L)
+                }
             }
-
-            val response = Json { ignoreUnknownKeys = true }.decodeFromString<GeminiResponse>(rawBody)
-            response.candidates?.firstOrNull()?.content?.parts?.firstOrNull()?.text
-                ?: "La IA respondió pero no generó texto."
-        } catch (e: Exception) {
-            "Error de conexión con Gemini: ${e.message}"
         }
+
+        return lastError
     }
 }

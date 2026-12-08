@@ -372,20 +372,22 @@ fun Application.configureRouting() {
     routing {
         post("/login") {
             val request = call.receive<LoginRequest>()
-            val cleanUser = request.username.trim()
+            val cleanUser = request.username.trim().removePrefix("@")
             val cleanPass = request.password.trim()
 
             val userFound = transaction {
                 UsersTable.selectAll()
-                    .where { (UsersTable.username eq cleanUser) and (UsersTable.password eq cleanPass) }
-                    .map {
+                    .firstOrNull {
+                        it[UsersTable.username].equals(cleanUser, ignoreCase = true) &&
+                                it[UsersTable.password] == cleanPass
+                    }
+                    ?.let {
                         AuthResponse(
                             success = true,
                             username = it[UsersTable.username],
                             role = it[UsersTable.role]
                         )
                     }
-                    .singleOrNull()
             }
 
             if (userFound != null) {
@@ -1036,8 +1038,8 @@ fun Application.configureRouting() {
             val req = call.receive<AiRecommendRequest>()
             val profile = transaction {
                 UsersTable.selectAll()
-                    .where { UsersTable.username eq req.username }
-                    .map {
+                    .firstOrNull { it[UsersTable.username].equals(req.username.trim(), ignoreCase = true) }
+                    ?.let {
                         UserProfileResponse(
                             username = it[UsersTable.username],
                             nombre = it[UsersTable.nombre],
@@ -1046,7 +1048,6 @@ fun Application.configureRouting() {
                             altura = it[UsersTable.altura]
                         )
                     }
-                    .singleOrNull()
             }
 
             val contextoUsuario = if (profile != null) {
@@ -1062,7 +1063,11 @@ fun Application.configureRouting() {
             }
 
             val textoIa = geminiService.generateContent(prompt)
-            call.respond(HttpStatusCode.OK, AiRecommendResponse(success = true, respuesta = textoIa))
+            val isError = textoIa.startsWith("Error") ||
+                    textoIa.startsWith("El Coach IA") ||
+                    textoIa.startsWith("No se pudo")
+
+            call.respond(HttpStatusCode.OK, AiRecommendResponse(success = !isError, respuesta = textoIa))
         }
     }
 }
