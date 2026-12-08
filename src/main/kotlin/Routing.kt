@@ -11,6 +11,7 @@ import org.jetbrains.exposed.sql.and
 import org.jetbrains.exposed.sql.insert
 import org.jetbrains.exposed.sql.selectAll
 import org.jetbrains.exposed.sql.transactions.transaction
+import org.jetbrains.exposed.sql.update
 
 @Serializable
 data class LoginRequest(val username: String, val password: String)
@@ -43,9 +44,25 @@ data class UserProfileResponse(
 )
 
 @Serializable
+data class UpdateProfileRequest(
+    val username: String,
+    val nombre: String,
+    val objetivo: String,
+    val peso: Double,
+    val altura: Double
+)
+
+@Serializable
+data class UsernameAvailabilityResponse(
+    val available: Boolean,
+    val suggestion: String,
+    val message: String
+)
+
+@Serializable
 data class AiRecommendRequest(
     val username: String,
-    val tipo: String, // "dieta", "rutina" o "consulta"
+    val tipo: String,
     val pregunta: String = ""
 )
 
@@ -54,6 +71,20 @@ data class AiRecommendResponse(
     val success: Boolean,
     val respuesta: String
 )
+
+private fun slugifyUsername(raw: String): String {
+    val replacements = mapOf(
+        'á' to 'a', 'é' to 'e', 'í' to 'i', 'ó' to 'o', 'ú' to 'u',
+        'ü' to 'u', 'ñ' to 'n'
+    )
+    return raw.trim()
+        .lowercase()
+        .map { replacements[it] ?: it }
+        .joinToString("")
+        .replace("\\s+".toRegex(), ".")
+        .filter { it in 'a'..'z' || it in '0'..'9' || it == '.' || it == '_' }
+        .trim('.')
+}
 
 fun Application.configureRouting() {
     val geminiService = GeminiService(System.getenv("GEMINI_API_KEY") ?: "")
@@ -87,6 +118,48 @@ fun Application.configureRouting() {
             }
         }
 
+        // Verifica disponibilidad del usuario y sugiere uno único basado en el nombre
+        get("/api/users/availability") {
+            val requestedUser = call.request.queryParameters["username"].orEmpty().trim()
+            val fullName = call.request.queryParameters["nombre"].orEmpty().trim()
+
+            val response = transaction {
+                val existingLower = UsersTable.selectAll()
+                    .map { it[UsersTable.username].lowercase() }
+                    .toSet()
+
+                val baseFromName = slugifyUsername(fullName).ifBlank { "atleta" }
+                var candidate = baseFromName
+                var counter = 1
+                while (candidate.lowercase() in existingLower) {
+                    candidate = "$baseFromName$counter"
+                    counter++
+                }
+
+                if (requestedUser.isBlank()) {
+                    UsernameAvailabilityResponse(
+                        available = false,
+                        suggestion = candidate,
+                        message = "Ingresa un nombre de usuario"
+                    )
+                } else if (requestedUser.lowercase() in existingLower) {
+                    UsernameAvailabilityResponse(
+                        available = false,
+                        suggestion = candidate,
+                        message = "El usuario '@$requestedUser' ya está en uso"
+                    )
+                } else {
+                    UsernameAvailabilityResponse(
+                        available = true,
+                        suggestion = candidate,
+                        message = "Usuario disponible"
+                    )
+                }
+            }
+
+            call.respond(HttpStatusCode.OK, response)
+        }
+
         post("/register") {
             val req = call.receive<RegisterRequest>()
             val cleanUser = req.username.trim()
@@ -102,16 +175,15 @@ fun Application.configureRouting() {
 
             val created = transaction {
                 val exists = UsersTable.selectAll()
-                    .where { UsersTable.username eq cleanUser }
-                    .count() > 0
+                    .any { it[UsersTable.username].equals(cleanUser, ignoreCase = true) }
                 if (exists) return@transaction false
 
                 UsersTable.insert {
                     it[username] = cleanUser
                     it[password] = cleanPass
                     it[role] = "USER"
-                    it[nombre] = req.nombre.ifBlank { cleanUser }
-                    it[objetivo] = req.objetivo.ifBlank { "Mantenimiento" }
+                    it[nombre] = req.nombre.trim().ifBlank { cleanUser }
+                    it[objetivo] = req.objetivo.trim().ifBlank { "Mantenimiento" }
                     it[peso] = req.peso
                     it[altura] = req.altura
                 }
@@ -131,7 +203,7 @@ fun Application.configureRouting() {
             } else {
                 call.respond(
                     HttpStatusCode.OK,
-                    AuthResponse(success = false, message = "Ese nombre de usuario ya existe")
+                    AuthResponse(success = false, message = "Ese nombre de usuario ya existe, elige otro")
                 )
             }
         }
@@ -154,6 +226,41 @@ fun Application.configureRouting() {
             }
             if (profile != null) {
                 call.respond(HttpStatusCode.OK, profile)
+            } else {
+                call.respond(HttpStatusCode.NotFound, ApiResponse(false, "Usuario no encontrado"))
+            }
+        }
+
+        // Actualiza datos físicos y nombre manteniendo intacto el username único
+        post("/api/user/update") {
+            val req = call.receive<UpdateProfileRequest>()
+            val cleanUser = req.username.trim()
+
+            val updatedProfile = transaction {
+                val updatedRows = UsersTable.update({ UsersTable.username eq cleanUser }) {
+                    it[nombre] = req.nombre.trim().ifBlank { cleanUser }
+                    it[objetivo] = req.objetivo.trim().ifBlank { "Mantenimiento" }
+                    it[peso] = req.peso
+                    it[altura] = req.altura
+                }
+                if (updatedRows == 0) return@transaction null
+
+                UsersTable.selectAll()
+                    .where { UsersTable.username eq cleanUser }
+                    .map {
+                        UserProfileResponse(
+                            username = it[UsersTable.username],
+                            nombre = it[UsersTable.nombre],
+                            objetivo = it[UsersTable.objetivo],
+                            peso = it[UsersTable.peso],
+                            altura = it[UsersTable.altura]
+                        )
+                    }
+                    .singleOrNull()
+            }
+
+            if (updatedProfile != null) {
+                call.respond(HttpStatusCode.OK, updatedProfile)
             } else {
                 call.respond(HttpStatusCode.NotFound, ApiResponse(false, "Usuario no encontrado"))
             }
