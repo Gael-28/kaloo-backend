@@ -7,7 +7,9 @@ import io.ktor.server.request.*
 import io.ktor.server.response.*
 import io.ktor.server.routing.*
 import kotlinx.serialization.Serializable
+import org.jetbrains.exposed.sql.SqlExpressionBuilder.eq
 import org.jetbrains.exposed.sql.and
+import org.jetbrains.exposed.sql.deleteWhere
 import org.jetbrains.exposed.sql.insert
 import org.jetbrains.exposed.sql.selectAll
 import org.jetbrains.exposed.sql.transactions.transaction
@@ -29,6 +31,7 @@ data class RegisterRequest(
     val username: String,
     val password: String,
     val nombre: String = "",
+    val role: String = "CLIENTE",
     val objetivo: String = "Mantenimiento",
     val peso: Double = 70.0,
     val altura: Double = 1.70
@@ -50,6 +53,28 @@ data class UpdateProfileRequest(
     val objetivo: String,
     val peso: Double,
     val altura: Double
+)
+
+@Serializable
+data class AdminUserItem(
+    val id: Int,
+    val username: String,
+    val nombre: String,
+    val role: String,
+    val objetivo: String,
+    val peso: Double,
+    val altura: Double
+)
+
+@Serializable
+data class UpdateUserRoleRequest(
+    val username: String,
+    val role: String
+)
+
+@Serializable
+data class DeleteUserRequest(
+    val username: String
 )
 
 @Serializable
@@ -135,7 +160,66 @@ fun Application.configureRouting() {
             }
         }
 
-        // Recuperar usuario(s) mediante el nombre registrado
+        // Lista real de usuarios registrados en Neon para el Panel de Administrador
+        get("/api/admin/users") {
+            val users = transaction {
+                UsersTable.selectAll()
+                    .orderBy(UsersTable.id)
+                    .map {
+                        AdminUserItem(
+                            id = it[UsersTable.id],
+                            username = it[UsersTable.username],
+                            nombre = it[UsersTable.nombre],
+                            role = it[UsersTable.role],
+                            objetivo = it[UsersTable.objetivo],
+                            peso = it[UsersTable.peso],
+                            altura = it[UsersTable.altura]
+                        )
+                    }
+            }
+            call.respond(HttpStatusCode.OK, users)
+        }
+
+        // Cambiar el rol de un usuario (CLIENTE / ENTRENADOR / ADMIN)
+        post("/api/admin/users/role") {
+            val req = call.receive<UpdateUserRoleRequest>()
+            val cleanUser = req.username.trim()
+            val newRole = req.role.trim().uppercase()
+
+            val updated = transaction {
+                UsersTable.update({ UsersTable.username eq cleanUser }) {
+                    it[role] = newRole
+                } > 0
+            }
+
+            if (updated) {
+                call.respond(HttpStatusCode.OK, ApiResponse(true, "Rol actualizado a $newRole"))
+            } else {
+                call.respond(HttpStatusCode.NotFound, ApiResponse(false, "Usuario no encontrado"))
+            }
+        }
+
+        // Eliminar un usuario desde el Panel de Administrador
+        post("/api/admin/users/delete") {
+            val req = call.receive<DeleteUserRequest>()
+            val cleanUser = req.username.trim()
+
+            if (cleanUser.equals("admin", ignoreCase = true)) {
+                call.respond(HttpStatusCode.BadRequest, ApiResponse(false, "No se puede eliminar la cuenta admin"))
+                return@post
+            }
+
+            val deleted = transaction {
+                UsersTable.deleteWhere { UsersTable.username eq cleanUser } > 0
+            }
+
+            if (deleted) {
+                call.respond(HttpStatusCode.OK, ApiResponse(true, "Usuario eliminado"))
+            } else {
+                call.respond(HttpStatusCode.NotFound, ApiResponse(false, "Usuario no encontrado"))
+            }
+        }
+
         post("/api/auth/recover-username") {
             val req = call.receive<RecoverUsernameRequest>()
             val cleanName = req.nombre.trim()
@@ -175,7 +259,6 @@ fun Application.configureRouting() {
             }
         }
 
-        // Restablecer contraseña verificando usuario + nombre registrado
         post("/api/auth/reset-password") {
             val req = call.receive<ResetPasswordRequest>()
             val cleanUser = req.username.trim().removePrefix("@")
@@ -268,6 +351,10 @@ fun Application.configureRouting() {
             val req = call.receive<RegisterRequest>()
             val cleanUser = req.username.trim()
             val cleanPass = req.password.trim()
+            val cleanRole = when (req.role.trim().uppercase()) {
+                "ENTRENADOR", "COACH" -> "ENTRENADOR"
+                else -> "CLIENTE"
+            }
 
             if (cleanUser.isBlank() || cleanPass.isBlank()) {
                 call.respond(
@@ -285,7 +372,7 @@ fun Application.configureRouting() {
                 UsersTable.insert {
                     it[username] = cleanUser
                     it[password] = cleanPass
-                    it[role] = "USER"
+                    it[role] = cleanRole
                     it[nombre] = req.nombre.trim().ifBlank { cleanUser }
                     it[objetivo] = req.objetivo.trim().ifBlank { "Mantenimiento" }
                     it[peso] = req.peso
@@ -300,7 +387,7 @@ fun Application.configureRouting() {
                     AuthResponse(
                         success = true,
                         username = cleanUser,
-                        role = "USER",
+                        role = cleanRole,
                         message = "Registro exitoso"
                     )
                 )
